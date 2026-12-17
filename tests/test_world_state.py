@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import datetime
 from unittest import mock
 
 import jsonschema
@@ -34,10 +35,22 @@ class WorldStateTests(unittest.TestCase):
         self.assertNotIn("capacity", summary)
 
     def setUp(self):
+        clock = mock.patch.object(world_state, "datetime", wraps=datetime).start()
+        self.addCleanup(mock.patch.stopall)
+        clock.now.return_value = datetime.fromisoformat("2026-09-10T15:00:00+00:00")
         self.raw = json.loads(
             (ROOT / "tests" / "fixtures" / "world-state" / "raw.json").read_text()
         )
         self.state = world_state.interpret(self.raw)
+
+    def legacy_capacity(self, project):
+        return {"fits": [{"project": project, "temporal_status": "today"}],
+                "freshness": {"status": "fresh", "warnings": []},
+                "inputs": {"benlab_artifact_sha256": "fixture-sha", "capacity_sources": [
+                    {"artifact": name, "status": "fresh", "generated_at": "2026-09-10T15:00:00+00:00",
+                     "timezone": "UTC", "window": {"start": "2026-09-10T00:00:00+00:00", "end": "2026-09-11T00:00:00+00:00"}}
+                    for name in ("calendar_snapshot.json", "calendar_free_blocks_next14.csv")
+                ]}}
 
     def machine_registry(self, lifecycle="operational"):
         return {
@@ -95,7 +108,11 @@ class WorldStateTests(unittest.TestCase):
             "schedule": {"capacity": {
                 "artifact_sha256": "schedule-sha",
                 "contract": {"name": "schedule-capacity", "schema_version": "1.0.0"},
-                "inputs": {"benlab_artifact_sha256": "benlab-sha"},
+                "inputs": {"benlab_artifact_sha256": "benlab-sha", "capacity_sources": [
+                    {"artifact": name, "status": capacity_status, "generated_at": raw["collected_at"],
+                     "timezone": "UTC", "window": {"start": "2026-09-10T00:00:00+00:00", "end": "2026-09-11T00:00:00+00:00"}}
+                    for name in ("calendar_snapshot.json", "calendar_free_blocks_next14.csv")
+                ]},
                 "freshness": {"status": capacity_status, "warnings": []},
                 "results": [{
                     "action_id": "benlab:homeauto", "project_id": "vault/homeauto.md",
@@ -315,12 +332,12 @@ class WorldStateTests(unittest.TestCase):
         raw = json.loads(json.dumps(self.raw))
         raw["sources"][4]["observed_at"] = raw["collected_at"]
         raw["sources"][4]["payload"].update({
-            "benlab": {"now": [{
+            "benlab": {"artifact_sha256": "fixture-sha", "now": [{
                 "project": "homeauto", "next_action": "Save an ingest receipt", "effort": "30m",
                 "stack": ["terminal", "repo"], "route": "repo_issue", "attention": "now",
                 "need_type": "evidence",
             }]},
-            "schedule": {"capacity": {"fits": [{"project": "homeauto", "temporal_status": "today"}]}},
+            "schedule": {"capacity": self.legacy_capacity("homeauto")},
         })
         registry = {"sources": [
             {
@@ -519,11 +536,11 @@ class WorldStateTests(unittest.TestCase):
         raw = json.loads(json.dumps(self.raw))
         raw["sources"][4]["observed_at"] = raw["collected_at"]
         raw["sources"][4]["payload"].update({
-            "benlab": {"now": [{
+            "benlab": {"artifact_sha256": "fixture-sha", "now": [{
                 "project": "homeauto", "next_action": "Make a decision", "stack": ["terminal"],
                 "route": "decision", "attention": "now",
             }]},
-            "schedule": {"capacity": {"fits": [{"project": "homeauto", "temporal_status": "today"}]}},
+            "schedule": {"capacity": self.legacy_capacity("homeauto")},
         })
         state = world_state.interpret(raw)
         coordination = next(item for item in state["observations"] if item["source"]["kind"] == "coordination")
@@ -537,11 +554,11 @@ class WorldStateTests(unittest.TestCase):
         raw = json.loads(json.dumps(self.raw))
         raw["sources"][4]["observed_at"] = raw["collected_at"]
         raw["sources"][4]["payload"].update({
-            "benlab": {"now": [{
+            "benlab": {"artifact_sha256": "fixture-sha", "now": [{
                 "project": "live-rig", "next_action": "Capture evidence",
                 "stack": ["camera", "hardware", "obsidian"], "attention": "now", "need_type": "evidence",
             }]},
-            "schedule": {"capacity": {"fits": [{"project": "live-rig", "temporal_status": "today"}]}},
+            "schedule": {"capacity": self.legacy_capacity("live-rig")},
         })
         raw["sources"].extend([
             {"source": {"kind": "system", "name": "bench"}, "observed_at": raw["collected_at"], "freshness_seconds": 120, "sensitivity": "internal", "confidence": 1.0, "payload": {}},

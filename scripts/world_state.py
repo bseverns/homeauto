@@ -10,10 +10,14 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capacity_freshness import reassess_capacity
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,6 +220,7 @@ def derive_opportunities(
     observations: list[dict[str, Any]],
     machines: list[dict[str, Any]],
     collected_at: str,
+    interpreted_at: datetime,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     coordination = next((item for item in observations if item["source"].get("semantic") == "benlab_context"), None)
     context = coordination.get("value", {}) if coordination else {}
@@ -301,7 +306,7 @@ def derive_opportunities(
         and capacity_benlab_sha
         and expected_benlab_sha == capacity_benlab_sha
     )
-    collected_time = parse_time(collected_at)
+    collected_time = interpreted_at
     opportunities = []
     for source_action in actions:
         capacity = capacity_for(source_action)
@@ -628,10 +633,26 @@ def interpret(
     previous_state: dict[str, Any] | None = None,
     studio_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    interpreted_at = datetime.now(timezone.utc)
     observations = normalize(raw, registry)
+    for observation in observations:
+        if observation["source"].get("semantic") != "benlab_context":
+            continue
+        context = observation.get("value") or {}
+        capacity = context.get("capacity")
+        if isinstance(capacity, dict):
+            inputs = capacity.get("inputs") or {}
+            benlab_hash = (context.get("benlab") or {}).get("artifact_sha256")
+            sources = inputs.get("capacity_sources") if benlab_hash and benlab_hash == inputs.get("benlab_artifact_sha256") else None
+            capacity["freshness"], capacity["results"] = reassess_capacity(
+                capacity.get("freshness") or {"status": "unknown"}, capacity.get("results") or [],
+                sources, interpreted_at,
+            )
+            if capacity["freshness"]["status"] != "fresh":
+                context["capacity_projects"] = []
     machines = derive_machines(observations, studio_registry or load_studio_registry())
     capabilities = derive_capabilities(machines)
-    opportunity_contract, opportunities = derive_opportunities(observations, machines, raw["collected_at"])
+    opportunity_contract, opportunities = derive_opportunities(observations, machines, raw["collected_at"], interpreted_at)
     situations = derive(observations, machines)
     if opportunities:
         situations = [

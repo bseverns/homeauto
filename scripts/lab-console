@@ -16,9 +16,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import jsonschema
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capacity_freshness import reassess_capacity
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -328,44 +330,7 @@ def summarize_capacity(path: Path, *, now: datetime | None = None) -> dict[str, 
         results = [dict(item) for item in payload.get("results", []) if isinstance(item, dict)]
         if freshness.get("status") != "fresh" and any(item.get("fit_status") == "fits" for item in results):
             raise ValueError("schedule capacity contract contains fits without fresh capacity evidence")
-        capacity_sources = inputs["capacity_sources"]
-        window_ends = [source["window"]["end"] for source in capacity_sources]
-        if any(end is None for end in window_ends):
-            valid_until = None
-            freshness["status"] = "unknown"
-            freshness["warnings"] = [
-                *freshness.get("warnings", []), "capacity evidence window end is unknown"
-            ]
-            for item in results:
-                if item.get("source_freshness") == "fresh":
-                    item["source_freshness"] = "unknown"
-        else:
-            try:
-                parsed_ends = []
-                for source, end in zip(capacity_sources, window_ends):
-                    declared_timezone = ZoneInfo(source["timezone"])
-                    parsed = datetime.fromisoformat(end.replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=declared_timezone)
-                    parsed_ends.append(parsed)
-                valid_until = min(parsed_ends)
-            except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
-                valid_until = None
-                freshness["status"] = "unknown"
-                freshness["warnings"] = [
-                    *freshness.get("warnings", []),
-                    "capacity evidence window end or timezone is invalid",
-                ]
-                for item in results:
-                    if item.get("source_freshness") == "fresh":
-                        item["source_freshness"] = "unknown"
-        if valid_until is not None and (now or datetime.now(timezone.utc)) > valid_until:
-            freshness["status"] = "stale"
-            warning = f"capacity evidence window ended at {valid_until.isoformat()}"
-            freshness["warnings"] = [*freshness.get("warnings", []), warning]
-            for item in results:
-                if item.get("source_freshness") == "fresh":
-                    item["source_freshness"] = "stale"
+        freshness, results = reassess_capacity(freshness, results, inputs["capacity_sources"], now)
         fits = []
         for item in results:
             if item.get("fit_status") != "fits":
@@ -750,6 +715,9 @@ def build_snapshot(config_path: Path = DEFAULT_CONFIG, *, now: datetime | None =
     benlab = load_summary("benlab_actions", summarize_benlab)
     capacity = load_summary("schedule_capacity", lambda path: summarize_capacity(path, now=now))
     labguard = load_summary("labguard_security", lambda path: summarize_labguard(path, now=now))
+    if capacity and not benlab:
+        warnings.append("schedule-capacity source binding cannot be verified without BenLab artifact")
+        capacity = None
     if benlab and capacity:
         capacity_input = capacity.get("inputs", {})
         mismatch = (

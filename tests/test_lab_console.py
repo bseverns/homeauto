@@ -155,7 +155,9 @@ class LabConsoleTests(unittest.TestCase):
             )
             self.assertEqual(expired["freshness"]["status"], "stale")
             self.assertEqual(expired["results"][0]["source_freshness"], "stale")
-            self.assertEqual(expired["fits"][0]["temporal_status"], "stale")
+            self.assertEqual(expired["fits"], [])
+            self.assertEqual(expired["fit_count"], 0)
+            self.assertEqual(expired["results"][0]["fit_status"], "capacity_unknown")
 
     def test_schedule_capacity_with_unknown_window_end_fails_closed(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -34,6 +34,9 @@ class ReliabilityPathIntegrationTests(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
+        clock = mock.patch.object(world_state, "datetime", wraps=datetime).start()
+        self.addCleanup(mock.patch.stopall)
+        clock.now.return_value = datetime.fromisoformat("2026-10-13T15:00:00+00:00")
         self.benlab_path = FIXTURES / "benlab-actions.json"
         self.schedule_path = FIXTURES / "schedule-capacity.json"
         self.benlab = json.loads(self.benlab_path.read_text(encoding="utf-8"))
@@ -153,6 +156,74 @@ class ReliabilityPathIntegrationTests(unittest.TestCase):
         self.assertEqual(no_telemetry["runtime"], "no telemetry")
         self.assertEqual(no_telemetry["readiness"], "unknown")
         self.assertNotEqual(no_telemetry["lifecycle"], "offline")
+
+    def test_capacity_freshness_is_recomputed_at_consumption(self):
+        cases = [
+            ("2026-10-15T03:00:00+00:00", "fresh"),
+            ("2026-10-15T03:00:01+00:00", "stale"),
+            ("2026-10-12T23:59:59+00:00", "unknown"),
+            ("2026-10-16T00:00:01+00:00", "stale"),
+        ]
+        payload = copy.deepcopy(self.schedule)
+        for source in payload["inputs"]["capacity_sources"]:
+            source["window"]["end"] = "2026-10-16T00:00:00+00:00"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capacity.json"
+            path.write_text(json.dumps(payload))
+            for now, expected in cases:
+                with self.subTest(now=now):
+                    summary = lab_console.summarize_capacity(path, now=datetime.fromisoformat(now))
+                    self.assertEqual(summary["freshness"]["status"], expected)
+                    if expected != "fresh":
+                        self.assertEqual(summary["fit_count"], 0)
+                        self.assertEqual(summary["fits"], [])
+                        self.assertNotEqual(summary["results"][0]["source_freshness"], "fresh")
+                        self.assertNotEqual(summary["results"][0]["fit_status"], "fits")
+
+    def test_persisted_snapshot_expires_at_interpretation_time(self):
+        snapshot = self.snapshot()
+        capacity = snapshot["schedule"]["capacity"]
+        for source in capacity["inputs"]["capacity_sources"]:
+            source["window"]["end"] = "2026-10-16T00:00:00+00:00"
+        capacity["results"][0]["capacity_end"] = "2026-10-16T00:00:00+00:00"
+        raw = self.raw(snapshot)
+        with mock.patch.object(world_state, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-10-15T03:00:01+00:00")
+            opportunity = world_state.interpret(raw, studio_registry=self.empty_registry)["opportunities"][0]
+        self.assertEqual(opportunity["state"], "capacity_stale")
+        self.assertNotEqual(opportunity["capacity"]["fit_status"], "fits")
+        self.assertNotEqual(opportunity["capacity"]["source_freshness"], "fresh")
+
+    def test_interpretation_boundary_and_unverifiable_sources(self):
+        snapshot = self.snapshot()
+        capacity = snapshot["schedule"]["capacity"]
+        for source in capacity["inputs"]["capacity_sources"]:
+            source["window"]["end"] = "2026-10-16T00:00:00+00:00"
+        capacity["results"][0]["capacity_start"] = "2026-10-15T02:00:00+00:00"
+        capacity["results"][0]["capacity_end"] = "2026-10-16T00:00:00+00:00"
+        raw = self.raw(snapshot)
+        original = copy.deepcopy(raw)
+        with mock.patch.object(world_state, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-10-15T03:00:00+00:00")
+            state = world_state.interpret(raw, studio_registry=self.empty_registry)
+            self.assertEqual(state["opportunities"][0]["state"], "available")
+            self.assertEqual(raw, original)
+            for source in raw["sources"][1]["payload"]["schedule"]["capacity"]["inputs"]["capacity_sources"]:
+                source["window"]["end"] = "2026-10-13T15:30:00+00:00"
+            clock.now.return_value = datetime.fromisoformat("2026-10-13T15:30:01+00:00")
+            state = world_state.interpret(raw, studio_registry=self.empty_registry)
+            self.assertEqual(state["opportunities"][0]["state"], "capacity_stale")
+            self.assertNotEqual(state["opportunities"][0]["capacity"]["fit_status"], "fits")
+            del raw["sources"][1]["payload"]["schedule"]["capacity"]["inputs"]["capacity_sources"]
+            state = world_state.interpret(raw, studio_registry=self.empty_registry)
+            self.assertEqual(state["opportunities"][0]["state"], "capacity_stale")
+            self.assertNotEqual(state["opportunities"][0]["capacity"]["fit_status"], "fits")
+        self.assertIn("capacity_sources", original["sources"][1]["payload"]["schedule"]["capacity"]["inputs"])
+
+    def test_missing_benlab_rejects_otherwise_valid_capacity(self):
+        snapshot = self.snapshot(benlab_path=Path("/definitely/missing/BenLab/actions.json"))
+        self.assertIsNone(snapshot["schedule"]["capacity"])
+        self.assertTrue(any("binding" in warning for warning in snapshot["warnings"]))
 
     def test_missing_or_invalid_upstream_sources_are_not_available(self):
         missing = self.snapshot(
